@@ -36,6 +36,7 @@ const dockerSessionAgentHomeVariables = {
   claude: ["CLAUDE_CONFIG_DIR"],
   codex: ["CODEX_HOME"],
   cursor: ["CURSOR_HOME"],
+  dsh: [],
   gemini: ["GEMINI_HOME"],
   opencode: ["OPENCODE_DATA_HOME"],
   pi: ["PI_CODING_AGENT_HOME"],
