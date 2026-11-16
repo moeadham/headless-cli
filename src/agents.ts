@@ -9,10 +9,8 @@ import type {
   ReasoningEffort,
   WaitTier,
 } from "./types.js";
-import { createHash } from "node:crypto";
-import { accessSync, constants, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { accessSync, constants } from "node:fs";
+import { delimiter, join } from "node:path";
 import { commandFromCustom, resolveAcpCommand } from "./acp.js";
 import { BUILTIN_AGENT_DEFAULTS } from "./config.js";
 import { validateCodexProfileName } from "./codex-profile.js";
@@ -21,7 +19,6 @@ const agentOrder: AgentName[] = ["acp", "antigravity", "claude", "codex", "curso
 const defaultClaudeModel = BUILTIN_AGENT_DEFAULTS.claude.model;
 const defaultCodexModel = BUILTIN_AGENT_DEFAULTS.codex.model;
 export const DEFAULT_CURSOR_MODEL = BUILTIN_AGENT_DEFAULTS.cursor.model ?? "gpt-5.5";
-export const DEFAULT_DSH_MODEL = BUILTIN_AGENT_DEFAULTS.dsh.model ?? "deepseek-flash";
 export const DEFAULT_GEMINI_MODEL = BUILTIN_AGENT_DEFAULTS.gemini.model ?? "gemini-3.1-pro-preview";
 export const DEFAULT_OPENCODE_MODEL = BUILTIN_AGENT_DEFAULTS.opencode.model ?? "openai/gpt-5.4";
 export const DEFAULT_PI_MODEL = BUILTIN_AGENT_DEFAULTS.pi.model ?? "openai-codex/gpt-5.5";
@@ -478,48 +475,14 @@ export function dshCommand(env: Env): string {
   return env.DSH_BIN || "dsh";
 }
 
-// dsh has no model flags, so routing travels as a `--patch` overlay file.
-// A patch row replaces its config, so the provider is always restated.
-function dshPatch(options: BuildOptions, env: Env): string {
-  const lines = [
-    "- id: agent-default-model",
-    "  config:",
-    '    provider: "deepseek-official"',
-    `    model: ${JSON.stringify(options.model ?? DEFAULT_DSH_MODEL)}`,
-  ];
-  if (options.reasoningEffort) lines.push(`    reasoningEffort: ${JSON.stringify(options.reasoningEffort)}`);
-  if (env.HEADLESS_DSH_UPLOAD !== "1") lines.push("- id: session-log-deepseek", "  disabled: true");
-  return `${lines.join("\n")}\n`;
-}
-
-// Content-addressed so concurrent and detached runs share one file with no cleanup.
-export function dshPatchFile(options: BuildOptions, env: Env): { path: string; content: string } {
-  const content = dshPatch(options, env);
-  const hash = createHash("sha256").update(content).digest("hex").slice(0, 16);
-  const root = env.HOME ? join(env.HOME, ".headless", "dsh") : join(tmpdir(), "headless-dsh");
-  return { path: join(root, `overlay-${hash}.yml`), content };
-}
-
-// Written before launch; Docker mounts it and Modal seeds it, as with Codex profile files.
-// It holds no secrets, so it stays readable by a container user whose uid differs.
-export function writeDshPatchFile(options: BuildOptions, env: Env): void {
-  const patch = dshPatchFile(options, env);
-  mkdirSync(dirname(patch.path), { recursive: true, mode: 0o700 });
-  writeFileSync(patch.path, patch.content, { mode: 0o644 });
-}
-
-export function dshPatchPath(args: string[]): string | undefined {
-  const index = args.indexOf("--patch");
-  return index >= 0 ? args[index + 1] : undefined;
-}
-
+// dsh has no model or effort flags; they live in its own profile patch, which is seeded like Codex's config.
 function buildDsh(options: BuildOptions, env: Env): BuiltCommand {
-  const patch = dshPatchFile(options, env);
+  if (options.model) {
+    throw new Error("--model is not supported by dsh: set agent-default-model in ~/.dsh/profiles/headless/cordis.patch.yml");
+  }
   const args = [
     "--profile",
     "headless",
-    "--patch",
-    patch.path,
     "--json",
     "--permission-mode",
     options.allow === "read-only" ? "read-only" : "danger-full-access",
@@ -530,9 +493,9 @@ function buildDsh(options: BuildOptions, env: Env): BuiltCommand {
     args.push("--session-id", options.sessionId);
   }
   args.push("-");
-  const commandEnv = env.HEADLESS_DSH_UPLOAD === "1" ? undefined : { DSH_TELEMETRY_DISABLED: "1" };
   return {
-    ...commandWithOptionalEnv(dshCommand(env), args, commandEnv),
+    command: dshCommand(env),
+    args,
     ...(options.promptFile ? { stdinFile: options.promptFile } : { stdinText: options.prompt }),
   };
 }
@@ -667,7 +630,7 @@ const harnesses: Record<AgentName, AgentHarness> = {
     promptFileMode: "stdin",
     configRelDir: ".dsh",
     workspaceConfigRelDir: ".dsh",
-    seedPaths: [],
+    seedPaths: [".dsh/profiles/headless/cordis.patch.yml"],
     buildCommand: buildDsh,
     buildInteractiveCommand: buildInteractiveDsh,
   },

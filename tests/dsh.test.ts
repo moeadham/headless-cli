@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { buildAgentCommand, buildInteractiveAgentCommand, dshPatchFile, waitTierForAgent, writeDshPatchFile } from "../src/agents.ts";
+import { buildAgentCommand, buildInteractiveAgentCommand, getAgentConfig, waitTierForAgent } from "../src/agents.ts";
 import { runCli } from "../src/cli.ts";
 import { buildDockerAgentCommand } from "../src/docker.ts";
 import { compactOversizedTraceLine } from "../src/relevant-trace.ts";
@@ -20,39 +20,26 @@ const trace = [
   line({ type: "final", sessionId: "session-1", reason: { kind: "completed" }, text: "all done" }),
 ].join("\n");
 
-test("builds a one-shot dsh command with a patch file and the task on stdin", () => {
-  const built = buildAgentCommand("dsh", { prompt: "hello", allow: "read-only" }, { HOME: "/home/u", DSH_BIN: "/opt/dsh" });
-  const patch = dshPatchFile({ prompt: "hello", allow: "read-only" }, { HOME: "/home/u" });
+test("builds a one-shot dsh command with the task on stdin", () => {
+  const built = buildAgentCommand("dsh", { prompt: "hello", allow: "read-only" }, { DSH_BIN: "/opt/dsh" });
   assert.equal(built.command, "/opt/dsh");
-  assert.match(patch?.path ?? "", /^\/home\/u\/\.headless\/dsh\/overlay-[0-9a-f]{16}\.yml$/);
   assert.deepEqual(built.args, [
-    "--profile", "headless", "--patch", patch?.path, "--json",
-    "--permission-mode", "read-only", "--approval-policy", "never", "-",
+    "--profile", "headless", "--json", "--permission-mode", "read-only", "--approval-policy", "never", "-",
   ]);
   assert.equal(built.stdinText, "hello");
-  assert.equal(built.env?.DSH_TELEMETRY_DISABLED, "1");
-  assert.equal(patch?.content, [
-    "- id: agent-default-model", "  config:", '    provider: "deepseek-official"', '    model: "deepseek-flash"',
-    "- id: session-log-deepseek", "  disabled: true", "",
-  ].join("\n"));
+  assert.equal(built.env, undefined);
 });
 
 test("dsh yolo is the default and resume passes the native session id", () => {
   const built = buildAgentCommand("dsh", { prompt: "x", sessionMode: "resume", sessionId: "session-1" }, { HOME: "/h" });
-  assert.deepEqual(built.args.slice(5), ["--permission-mode", "danger-full-access", "--approval-policy", "never", "--session-id", "session-1", "-"]);
+  assert.deepEqual(built.args.slice(3), ["--permission-mode", "danger-full-access", "--approval-policy", "never", "--session-id", "session-1", "-"]);
   const fresh = buildAgentCommand("dsh", { prompt: "x", sessionMode: "new", sessionId: "ignored" }, { HOME: "/h" });
   assert.equal(fresh.args.includes("--session-id"), false);
 });
 
-test("dsh patch carries model and effort", () => {
-  const patch = dshPatchFile({ prompt: "x", model: "deepseek-v4-pro", reasoningEffort: "high" }, { HOME: "/h" });
-  assert.match(patch.content, /model: "deepseek-v4-pro"\n {4}reasoningEffort: "high"\n/);
-});
-
-test("HEADLESS_DSH_UPLOAD keeps DSH upload defaults", () => {
-  const built = buildAgentCommand("dsh", { prompt: "x" }, { HOME: "/h", HEADLESS_DSH_UPLOAD: "1" });
-  assert.doesNotMatch(dshPatchFile({ prompt: "x" }, { HOME: "/h", HEADLESS_DSH_UPLOAD: "1" }).content, /session-log-deepseek/);
-  assert.equal(built.env, undefined);
+test("dsh rejects --model and seeds its own profile patch", () => {
+  assert.throws(() => buildAgentCommand("dsh", { prompt: "x", model: "deepseek-v4-pro" }, {}), /--model is not supported by dsh/);
+  assert.deepEqual(getAgentConfig("dsh").seedPaths, [".dsh/profiles/headless/cordis.patch.yml"]);
 });
 
 test("dsh rejects tmux", () => {
@@ -89,18 +76,15 @@ test("oversized dsh final keeps its outcome", () => {
   assert.equal(extractAgentError("dsh", compactOversizedTraceLine("dsh", big)), "");
 });
 
-test("Docker mounts the dsh patch at its host path", () => {
+test("Docker seeds the dsh profile patch and forwards the API key", () => {
   const home = mkdtempSync(join(tmpdir(), "dsh-docker-"));
-  const options = { prompt: "x" };
-  writeDshPatchFile(options, { HOME: home });
-  const command = buildAgentCommand("dsh", options, { HOME: home });
-  const path = dshPatchFile(options, { HOME: home }).path;
+  mkdirSync(join(home, ".dsh/profiles/headless"), { recursive: true });
+  writeFileSync(join(home, ".dsh/profiles/headless/cordis.patch.yml"), "[]\n");
   const docker = buildDockerAgentCommand({
-    agent: "dsh", command, dockerArgs: [], dockerEnv: [], env: { HOME: home, DEEPSEEK_API_KEY: "k" },
-    image: "image", workDir: tmpdir(),
+    agent: "dsh", command: buildAgentCommand("dsh", { prompt: "x" }, {}), dockerArgs: [], dockerEnv: [],
+    env: { HOME: home, DEEPSEEK_API_KEY: "k" }, image: "image", workDir: tmpdir(),
   });
-  assert.ok(docker.args.includes(`${path}:${path}:ro`));
-  assert.equal(docker.args[docker.args.indexOf("--patch") + 1], path);
+  assert.ok(docker.args.some((arg) => arg.endsWith(".dsh/profiles/headless/cordis.patch.yml:ro")));
   assert.ok(docker.args.includes("DEEPSEEK_API_KEY"));
 });
 
@@ -109,10 +93,8 @@ function fixture(script: string) {
   writeFileSync(join(home, "dsh"), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-const patchPath = args[args.indexOf('--patch') + 1];
-const patch = fs.readFileSync(patchPath, 'utf8');
 const task = fs.readFileSync(0, 'utf8');
-fs.writeFileSync(process.env.HOME + '/call.json', JSON.stringify({ args, patch, patchMode: fs.statSync(patchPath).mode & 0o777, task, telemetry: process.env.DSH_TELEMETRY_DISABLED }));
+fs.writeFileSync(process.env.HOME + '/call.json', JSON.stringify({ args, task }));
 ${script}
 `, { mode: 0o755 });
   const out: string[] = [];
@@ -127,16 +109,12 @@ ${script}
 
 const success = `console.log(${JSON.stringify(trace)});`;
 
-test("CLI runs dsh end to end and writes the patch file", async () => {
+test("CLI runs dsh end to end", async () => {
   const run = fixture(success);
-  const code = await runCli(["dsh", "--prompt", "hi", "--model", "deepseek-v4-pro"], { env: run.env, ...run.io });
+  const code = await runCli(["dsh", "--prompt", "hi"], { env: run.env, ...run.io });
   assert.equal(code, 0, run.err.join(""));
   assert.equal(run.out.join("").trim(), "all done");
-  const call = run.call();
-  assert.equal(call.task, "hi");
-  assert.equal(call.telemetry, "1");
-  assert.match(call.patch, /model: "deepseek-v4-pro"/);
-  assert.equal(call.patchMode, 0o644);
+  assert.equal(run.call().task, "hi");
 });
 
 test("CLI reports dsh usage and stores the native session for resume", async () => {
@@ -166,16 +144,6 @@ test("CLI streams a dsh prompt file on stdin", async () => {
   writeFileSync(promptFile, "from file");
   assert.equal(await runCli(["dsh", "--prompt-file", promptFile], { env: run.env, ...run.io }), 0, run.err.join(""));
   assert.equal(run.call().task, "from file");
-});
-
-test("CLI defaults dsh to deepseek-flash and reports the route in usage", async () => {
-  const run = fixture(success);
-  assert.equal(await runCli(["dsh", "--prompt", "hi", "--usage"], { env: run.env, ...run.io }), 0, run.err.join(""));
-  const call = run.call();
-  const content: string = call.patch;
-  assert.match(content, /provider: "deepseek-official"\n {4}model: "deepseek-flash"/);
-  assert.match(content, /session-log-deepseek/);
-  assert.match(run.out.join(""), /"provider":"deepseek-official","model":"deepseek-flash"/);
 });
 
 test("a dsh launch failure is not reported as a missing final event", async () => {

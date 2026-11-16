@@ -16,7 +16,6 @@ export const defaultForwardedEnvNames = [
   "CODEX_API_KEY",
   "CURSOR_API_KEY",
   "DEEPSEEK_API_KEY",
-  "DEEPSEEK_BASE_URL",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
   "GOOGLE_APPLICATION_CREDENTIALS",
